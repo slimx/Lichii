@@ -19,6 +19,7 @@ add_executable(tests
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
+    video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
@@ -28,6 +29,7 @@ add_executable(tests
     video_core/semaphore_waiters.cpp
     video_core/hdr_output.cpp
     video_core/host_vsync.cpp
+    video_core/present_recovery.cpp
     core/mii_model.cpp
     core/address_space.cpp
     core/nx2_streamplay.cpp
@@ -158,6 +160,7 @@ add_executable(tests
     video_core/async_shader_emission.cpp
     video_core/oot_network.cpp
     video_core/page_filter.cpp
+    video_core/query_flush_race.cpp
     video_core/query_stream.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
@@ -289,6 +292,7 @@ add_executable(tests
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
+    core/bsd_airplane_loopback_ipc.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
