@@ -71,6 +71,25 @@ std::mutex api_mutex;
 std::string api_base{ApiBase};
 std::deque<std::chrono::steady_clock::time_point> recent_requests;
 std::atomic_bool sign_in_running{false};
+enum class GameOnlineMode { NoGame, Offline, Online };
+std::atomic<GameOnlineMode> game_online_mode{GameOnlineMode::NoGame};
+std::mutex game_connections_mutex;
+u64 game_generation{};
+std::size_t game_connection_count{};
+using GameClock = GameConnection::Clock;
+std::atomic<GameClock::duration::rep> game_lock_deadline{GameClock::duration::min().count()};
+auto game_latest_activity = GameClock::time_point::min();
+
+void PublishGameLock(GameClock::time_point now) {
+    const bool was_locked = GameSpeedLocked(now);
+    game_latest_activity = (std::max)(game_latest_activity, now);
+    const auto deadline = game_connection_count == 0 ? game_latest_activity + GameConnection::Grace
+                                                     : GameClock::time_point::max();
+    game_lock_deadline.store(deadline.time_since_epoch().count(), std::memory_order_relaxed);
+    if (!was_locked) {
+        LOG_INFO(Common, "Speed locked to 100% for online play");
+    }
+}
 // Taken after account_mutex when both are held.
 std::mutex social_mutex;
 std::unordered_map<Common::UUID, SocialCache> social_caches;
@@ -822,7 +841,95 @@ bool TakeRequestSlot() {
 }
 
 bool OnlinePlayActive() {
-    return Settings::values.nextendo_enabled.GetValue();
+    const auto mode = game_online_mode.load(std::memory_order_relaxed);
+    return mode == GameOnlineMode::NoGame ? Settings::values.nextendo_enabled.GetValue()
+                                          : mode == GameOnlineMode::Online;
+}
+
+bool GameOnlineEnabled() {
+    return game_online_mode.load(std::memory_order_relaxed) == GameOnlineMode::Online;
+}
+
+GameOnlinePlay::GameOnlinePlay() {
+    const auto mode = Settings::values.nextendo_enabled.GetValue() ? GameOnlineMode::Online
+                                                                   : GameOnlineMode::Offline;
+    std::scoped_lock lock{game_connections_mutex};
+    ++game_generation;
+    game_online_mode.store(mode, std::memory_order_relaxed);
+}
+
+GameOnlinePlay::~GameOnlinePlay() {
+    std::scoped_lock lock{game_connections_mutex};
+    game_online_mode.store(GameOnlineMode::NoGame, std::memory_order_relaxed);
+    game_connection_count = 0;
+    game_latest_activity = GameClock::time_point::min();
+    game_lock_deadline.store(GameClock::duration::min().count(), std::memory_order_relaxed);
+}
+
+GameConnection::GameConnection() {
+    std::scoped_lock lock{game_connections_mutex};
+    generation = game_generation;
+}
+
+GameConnection::~GameConnection() {
+    Disconnect();
+}
+
+GameConnection::GameConnection(GameConnection&& other) noexcept {
+    std::scoped_lock lock{game_connections_mutex};
+    generation = std::exchange(other.generation, 0);
+    connected = std::exchange(other.connected, false);
+    peer = std::exchange(other.peer, false);
+    probe_pending = std::exchange(other.probe_pending, false);
+}
+
+void GameConnection::Connect(Clock::time_point now) {
+    std::scoped_lock lock{game_connections_mutex};
+    if (!GameOnlineEnabled() || generation != game_generation || connected) {
+        return;
+    }
+    connected = true;
+    ++game_connection_count;
+    PublishGameLock(now);
+}
+
+void GameConnection::Disconnect(Clock::time_point now) {
+    std::scoped_lock lock{game_connections_mutex};
+    if (std::exchange(connected, false) && generation == game_generation &&
+        GameOnlineEnabled()) {
+        --game_connection_count;
+        PublishGameLock(now);
+    }
+}
+
+void GameConnection::Datagram(bool provider, bool outgoing, Clock::time_point now) {
+    std::scoped_lock lock{game_connections_mutex};
+    if (!GameOnlineEnabled() || generation != game_generation) {
+        return;
+    }
+    const bool locked = GameSpeedLocked(now);
+    if (!provider && !peer && !(outgoing && locked)) {
+        return;
+    }
+    if (!outgoing) {
+        probe_pending = false;
+        PublishGameLock(now);
+    } else if (!locked && !probe_pending) {
+        probe_pending = true;
+        PublishGameLock(now);
+    }
+    peer = true;
+}
+
+bool GameSpeedLocked() {
+    const auto deadline = game_lock_deadline.load(std::memory_order_relaxed);
+    return deadline != GameClock::duration::min().count() &&
+           (deadline == GameClock::duration::max().count() ||
+            GameClock::now().time_since_epoch().count() < deadline);
+}
+
+bool GameSpeedLocked(GameClock::time_point now) {
+    return now.time_since_epoch().count() < game_lock_deadline.load(std::memory_order_relaxed);
 }
 
 void SetApiBaseForTests(std::string base) {
@@ -1044,6 +1151,29 @@ std::optional<OnlineStatus> ParseOnlineStatus(std::string_view body) {
     }
 }
 
+namespace {
+
+// The authorize page answers a scope the app may not use with an error page (HTTP 400) that never
+// comes back to the callback. Asks it for Scopes, then for OnlineScopes, and returns the first it
+// doesn't refuse. A page that can't be reached or answers anything else doesn't count as a refusal.
+// nullopt when it refuses both.
+std::optional<std::string> AllowedScopes(ApiClient& api, std::string_view client_id, u16 port) {
+    for (const std::string_view scope : {Scopes, OnlineScopes}) {
+        const std::string url = BuildAuthorizeUrl(client_id, "preflight", "preflight", port, scope);
+        const auto result = api.Get(std::string_view{url}.substr(ApiBase.size()), {});
+        std::string body = result ? result->body : std::string{};
+        std::ranges::transform(body, body.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!result || result->status != 400 || body.find("scope") == std::string::npos) {
+            return std::string{scope};
+        }
+        LOG_WARNING(Common, "nextendo.network doesn't let this app use the scopes {}", scope);
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
                     const std::function<void(const std::string&)>& open_url, std::stop_token stop) {
     SignInResult out;
@@ -1137,9 +1267,18 @@ SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
     server->wait_until_ready();
 
     ApiClient api{15};
+    auto scope = AllowedScopes(api, client_id, callback_port);
+    if (stop.stop_requested()) {
+        out.error = "Sign-in was cancelled.";
+        return out;
+    }
+    if (!scope) {
+        out.error = "nextendo.network doesn't let Lichii sign in: the app may not use the scopes "
+                    "online play needs.";
+        return out;
+    }
     // When nextendo.network refuses scopes for the app, signs in again without them, so online
     // play works whether the app offers them or not.
-    std::string scope{Scopes};
     std::optional<TokenResponse> token;
     while (!token) {
         const auto pkce = MakePkce();
@@ -1153,7 +1292,7 @@ SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
             std::scoped_lock lock{mutex};
             state = std::move(*next_state);
             callback.reset();
-            url = BuildAuthorizeUrl(client_id, state, pkce->challenge, callback_port, scope);
+            url = BuildAuthorizeUrl(client_id, state, pkce->challenge, callback_port, *scope);
         }
         open_url(url);
         std::optional<Callback> answer;
@@ -1169,7 +1308,7 @@ SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
         }
         if (!answer->error.empty()) {
             auto next =
-                answer->scope_rejected ? ScopesAfterRefusal(scope, answer->error) : std::nullopt;
+                answer->scope_rejected ? ScopesAfterRefusal(*scope, answer->error) : std::nullopt;
             if (!next) {
                 out.error = answer->error;
                 return out;
@@ -1188,7 +1327,7 @@ SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
         };
         const auto result = api.Post(TokenPath, BaseHeaders(client_id), form);
         if (const auto refusal = TokenScopeRefusal(result)) {
-            if (auto next = ScopesAfterRefusal(scope, *refusal)) {
+            if (auto next = ScopesAfterRefusal(*scope, *refusal)) {
                 LOG_WARNING(Common,
                             "nextendo.network refused the sign-in's scopes ({}); signing "
                             "in with {}",
@@ -1212,7 +1351,7 @@ SignInResult SignIn(std::string_view client_id, const Common::UUID& profile,
     ApplyTokens(account, *token);
     // RFC 6749 5.1: the reply leaves the scope out when it grants the one asked for.
     if (account.scope.empty()) {
-        account.scope = scope;
+        account.scope = *scope;
     }
     account.social_unavailable = !HasSocialScopes(account);
     if (account.nex_token.empty() &&

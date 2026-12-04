@@ -190,6 +190,7 @@ add_executable(lichii
 
     game/game_tree.h game/game_tree.cpp
     game/game_card.h game/game_card.cpp
+    game/folder_badge.h game/folder_badge.cpp
     game/search_field.h game/search_field.cpp
 
     hotkeys.cpp
@@ -251,6 +252,7 @@ add_executable(lichii
     user_data_migration.h user_data_migration.cpp
 
     lichii.qrc
+    whats_new.qrc
     lichii.rc
     migration_dialog.h migration_dialog.cpp
     nup_dialogs.h nup_dialogs.cpp
@@ -265,6 +267,7 @@ add_executable(lichii
 
     spotlight/theme.cpp spotlight/theme.h
     spotlight/hero.cpp spotlight/hero.h
+    spotlight/dither.cpp spotlight/dither.h
     spotlight/hero_art.cpp spotlight/hero_art.h
     spotlight/launcher.cpp spotlight/launcher.h
     spotlight/library_header.cpp spotlight/library_header.h
@@ -492,7 +495,7 @@ target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(lichii PRIVATE ZLIB::ZLIB)
 if (WIN32)
-    target_link_libraries(lichii PRIVATE advapi32)
+    target_link_libraries(lichii PRIVATE advapi32 shell32)
 endif()
 target_link_libraries(lichii PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
 if (ENABLE_OPENGL)
